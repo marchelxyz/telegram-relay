@@ -1,6 +1,8 @@
 import os
+from urllib.parse import urlparse
+
 import httpx
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Response
 from pydantic import BaseModel
 
 app = FastAPI()
@@ -19,6 +21,68 @@ class SendMessageRequest(BaseModel):
     message_thread_id: int | None = None
 
 
+class AnswerCallbackQueryRequest(BaseModel):
+    callback_query_id: str
+    text: str | None = None
+    show_alert: bool | None = None
+
+
+class GetFileRequest(BaseModel):
+    file_id: str
+
+
+class DownloadFileRequest(BaseModel):
+    file_path: str
+
+
+class FetchUrlRequest(BaseModel):
+    url: str
+
+
+def require_secret(x_relay_secret: str | None) -> None:
+    if x_relay_secret != RELAY_SECRET:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+def telegram_error_response(response: httpx.Response) -> HTTPException:
+    try:
+        body = response.json()
+    except Exception:
+        body = {"ok": False, "description": response.text}
+    status_code = response.status_code if response.status_code >= 400 else 502
+    return HTTPException(status_code=status_code, detail=body)
+
+
+async def post_telegram_method(method: str, data: dict) -> dict:
+    timeout = httpx.Timeout(30.0, connect=20.0)
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        response = await client.post(f"{TELEGRAM_API}/{method}", json=data)
+
+    try:
+        body = response.json()
+    except Exception:
+        body = {"ok": False, "description": response.text}
+
+    if response.status_code >= 400 or not body.get("ok"):
+        status_code = response.status_code if response.status_code >= 400 else 502
+        raise HTTPException(status_code=status_code, detail=body)
+
+    return body
+
+
+def validate_telegram_file_path(file_path: str) -> None:
+    parsed = urlparse(file_path)
+    if parsed.scheme or parsed.netloc or file_path.startswith("/"):
+        raise HTTPException(status_code=400, detail="Invalid Telegram file path")
+
+
+def validate_telegram_photo_url(url: str) -> None:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or host not in {"t.me", "telegram.org"}:
+        raise HTTPException(status_code=400, detail="Only Telegram photo URLs are allowed")
+
+
 @app.get("/health")
 async def health():
     return {"ok": True}
@@ -29,21 +93,61 @@ async def send_message(
     payload: SendMessageRequest,
     x_relay_secret: str | None = Header(default=None),
 ):
-    if x_relay_secret != RELAY_SECRET:
-        raise HTTPException(status_code=401, detail="Unauthorized")
+    require_secret(x_relay_secret)
+    return await post_telegram_method("sendMessage", payload.model_dump(exclude_none=True))
 
-    data = payload.model_dump(exclude_none=True)
 
-    timeout = httpx.Timeout(30.0, connect=20.0)
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        response = await client.post(f"{TELEGRAM_API}/sendMessage", json=data)
+@app.post("/answer-callback-query")
+async def answer_callback_query(
+    payload: AnswerCallbackQueryRequest,
+    x_relay_secret: str | None = Header(default=None),
+):
+    require_secret(x_relay_secret)
+    return await post_telegram_method("answerCallbackQuery", payload.model_dump(exclude_none=True))
 
-    try:
-        body = response.json()
-    except Exception:
-        body = {"ok": False, "description": response.text}
 
-    if response.status_code >= 400 or not body.get("ok"):
-        raise HTTPException(status_code=response.status_code, detail=body)
+@app.post("/get-file")
+async def get_file(
+    payload: GetFileRequest,
+    x_relay_secret: str | None = Header(default=None),
+):
+    require_secret(x_relay_secret)
+    return await post_telegram_method("getFile", payload.model_dump(exclude_none=True))
 
-    return body
+
+@app.post("/download-file")
+async def download_file(
+    payload: DownloadFileRequest,
+    x_relay_secret: str | None = Header(default=None),
+):
+    require_secret(x_relay_secret)
+    validate_telegram_file_path(payload.file_path)
+
+    timeout = httpx.Timeout(60.0, connect=20.0, read=45.0)
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        response = await client.get(f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{payload.file_path}")
+
+    if response.status_code >= 400:
+        raise telegram_error_response(response)
+
+    media_type = response.headers.get("content-type") or "application/octet-stream"
+    return Response(content=response.content, media_type=media_type)
+
+
+@app.post("/fetch-url")
+async def fetch_url(
+    payload: FetchUrlRequest,
+    x_relay_secret: str | None = Header(default=None),
+):
+    require_secret(x_relay_secret)
+    validate_telegram_photo_url(payload.url)
+
+    timeout = httpx.Timeout(30.0, connect=20.0, read=30.0)
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        response = await client.get(payload.url)
+
+    if response.status_code >= 400:
+        raise telegram_error_response(response)
+
+    media_type = response.headers.get("content-type") or "application/octet-stream"
+    return Response(content=response.content, media_type=media_type)
