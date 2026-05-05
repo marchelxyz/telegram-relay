@@ -2,13 +2,19 @@ import os
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException, Response
+from fastapi import FastAPI, Header, HTTPException, Request, Response
 from pydantic import BaseModel
 
 app = FastAPI()
 
 TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 RELAY_SECRET = os.environ["RELAY_SECRET"]
+MAIN_TELEGRAM_WEBHOOK_URL = (
+    os.getenv("MAIN_TELEGRAM_WEBHOOK_URL")
+    or os.getenv("APP_TELEGRAM_WEBHOOK_URL")
+    or ""
+).strip()
+TELEGRAM_WEBHOOK_SECRET = (os.getenv("TELEGRAM_WEBHOOK_SECRET") or "").strip()
 
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
 
@@ -85,7 +91,62 @@ def validate_telegram_photo_url(url: str) -> None:
 
 @app.get("/health")
 async def health():
-    return {"ok": True}
+    return {
+        "ok": True,
+        "inbound_webhook_configured": bool(MAIN_TELEGRAM_WEBHOOK_URL),
+    }
+
+
+async def forward_telegram_update(update: dict) -> dict:
+    if not MAIN_TELEGRAM_WEBHOOK_URL:
+        raise HTTPException(
+            status_code=503,
+            detail="MAIN_TELEGRAM_WEBHOOK_URL is not configured",
+        )
+
+    timeout = httpx.Timeout(30.0, connect=20.0, read=25.0)
+    headers = {
+        "X-Forwarded-By": "telegram-relay",
+        "X-Relay-Secret": RELAY_SECRET,
+    }
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        response = await client.post(
+            MAIN_TELEGRAM_WEBHOOK_URL,
+            json=update,
+            headers=headers,
+        )
+
+    if response.status_code >= 400:
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "message": "Main Telegram webhook rejected update",
+                "status_code": response.status_code,
+                "body": response.text[:1000],
+            },
+        )
+
+    try:
+        return response.json()
+    except Exception:
+        return {"ok": True, "body": response.text[:1000]}
+
+
+@app.post("/telegram/webhook")
+async def telegram_webhook(
+    request: Request,
+    x_telegram_bot_api_secret_token: str | None = Header(default=None),
+):
+    if TELEGRAM_WEBHOOK_SECRET and x_telegram_bot_api_secret_token != TELEGRAM_WEBHOOK_SECRET:
+        raise HTTPException(status_code=401, detail="Invalid Telegram webhook secret")
+
+    try:
+        update = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
+
+    forwarded = await forward_telegram_update(update)
+    return {"ok": True, "forwarded": forwarded}
 
 
 @app.post("/send-message")
